@@ -1,27 +1,6 @@
-/* Ember Fist — page chrome around the canvas: a dark backdrop, the game centred,
-   and one line of controls underneath. The game itself is drawn on the canvas. */
-* { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: #0a0616; }
-body {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: Arial, Helvetica, sans-serif;
-}
+/* Ember Fist page chrome: dark backdrop, centred arena, one line of controls. */
+html, body { margin: 0; padding: 0; background: #0d0b16; }
+body { min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
 .stage { text-align: center; }
-canvas {
-  display: block;
-  width: min(960px, 96vw);
-  height: auto;
-  border: 2px solid #3a2a52;
-  border-radius: 8px;
-  background: #120a2e;
-  box-shadow: 0 0 48px rgba(255, 77, 109, 0.25);
-}
-.hint {
-  margin: 12px 0 0;
-  color: #b9a8d8;
-  font-size: 13px;
-  line-height: 1.5;
-}
+#arena { display: block; width: 960px; max-width: 96vw; height: auto; background: #14102a; border: 3px solid #3a2f5e; border-radius: 6px; box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6); }
+.keys { color: #b9b3d6; font-size: 13px; letter-spacing: 0.02em; margin: 10px 0 0; }
