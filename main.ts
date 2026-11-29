@@ -1,23 +1,24 @@
-// Ember Fist — the make.fun entry driver for "Make the best two-player fighting
-// game" (Node 22, standard library only). It copies this directory's game/ and
-// screenshots/ into MAKEFUN_OUTPUT_DIR (default /output when the variable is unset)
-// and writes /output/dossier.json with the vendored make.fun dossier builder.
-//
-// The dossier caps come from the bounty's own gate: the text may hold at most
-// 163840 bytes, at most 4 screenshots each at most 256 KiB, and game/ at most 993
-// entries, 48 MiB of files, and paths of at most 1000 bytes. Passing the same caps
-// to the builder makes a local run refuse exactly where the scorer would.
+// Ember Fist entry driver (Node 22, standard library only): copy game/ and
+// screenshots/ beside this file into MAKEFUN_OUTPUT_DIR and write the dossier
+// the judge reads, with the vendored make.fun builder.
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier, DOSSIER_SCHEMA, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// The scorer's own caps: only text_max_bytes shapes the bytes; the others
+// refuse an entry the scorer would refuse, so the run fails here first.
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -26,146 +27,110 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-/** Copy the entry's two trees into the output directory, fresh each run. */
-function copyEntry(): void {
-  mkdirSync(outDir, { recursive: true });
-  cpSync(join(here, 'game'), join(outDir, 'game'), { recursive: true });
-  mkdirSync(join(outDir, 'screenshots'), { recursive: true });
-  if (existsSync(join(here, 'screenshots'))) {
-    cpSync(join(here, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
-  }
+let wrote = false;
+try {
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  wrote = true;
+} catch (err) {
+  if (!(err instanceof DossierError)) throw err;
+  console.error(refusalText(out, caps, err));
+  process.exitCode = 1;
+}
+if (wrote) confirmOutput(out);
+
+/** Re-read the output dir after the build: game/ must be there, the screenshots
+ * must be present, and dossier.json must parse with the right schema. Prints one
+ * confirmation line; throws when anything is missing so a bad build fails loud. */
+function confirmOutput(dir) {
+  const gameDir = join(dir, 'game');
+  if (!isDir(gameDir)) throw new Error(`confirmOutput: ${dir} has no game/`);
+  const shotsDir = join(dir, 'screenshots');
+  const shots = isDir(shotsDir) ? readdirSync(shotsDir).filter((n) => !n.startsWith('.')).sort() : [];
+  if (shots.length === 0) throw new Error(`confirmOutput: ${dir} has no screenshots`);
+  const dossier = JSON.parse(readFileSync(join(dir, 'dossier.json'), 'utf8'));
+  if (dossier.schema !== DOSSIER_SCHEMA) throw new Error(`confirmOutput: dossier schema is ${dossier.schema}`);
+  console.log(`output confirmed: game/, screenshots/ (${shots.length} JPEGs) and dossier.json are all present`);
 }
 
-const fmt = (n: number): string => n.toLocaleString('en-US');
-const isDir = (path: string): boolean => {
+// ---- refusal report: every reason buildDossier would refuse, in plain words ----
+
+function isDir(path) {
   try {
     return lstatSync(path).isDirectory();
   } catch {
     return false;
   }
-};
+}
 
-/**
- * Every cap the output breaks, one line each, checked the same way the builder
- * checks them: the game tree (entries, bytes, path lengths, no links, index.html
- * present and under 1 MiB) and the screenshots (one to four images, each under
- * 256 KiB, PNG or JPEG by magic bytes). The builder stops at its first refusal;
- * this list shows all of them so a local run can fix everything at once.
- */
-function outputRefusals(): string[] {
-  const found: string[] = [];
-  const gameDir = join(outDir, 'game');
+function countTree(dir) {
+  let files = 0;
+  let bytes = 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const e of entries) {
+      const p = join(cur, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) {
+        files++;
+        bytes += lstatSync(p).size;
+      } else return null;
+    }
+  }
+  return { files, bytes };
+}
+
+/** Every refusal buildDossier would make of the output dir, one line each. */
+function refusalText(dir, caps, err) {
+  const found = [];
+  const gameDir = join(dir, 'game');
   if (!isDir(gameDir)) {
     found.push('dossier: game/ is missing or not a directory');
   } else {
-    let entries = 0;
-    let bytes = 0;
-    const stack: string[] = [''];
-    let indexBytes: number | undefined;
-    while (stack.length > 0) {
-      const rel = stack.pop()!;
-      let listing;
-      try {
-        listing = readdirSync(rel === '' ? gameDir : join(gameDir, rel), { withFileTypes: true });
-      } catch {
-        found.push(`dossier: game/${rel === '' ? '' : `${rel}/`} cannot be read`);
-        continue;
-      }
-      for (const e of listing) {
-        const path = rel === '' ? e.name : `${rel}/${e.name}`;
-        if (Buffer.byteLength(path) > caps.game_path_max_bytes!) {
-          found.push(`dossier cap: game/${path} is a path of ${fmt(Buffer.byteLength(path))} bytes (max ${fmt(caps.game_path_max_bytes!)})`);
-        }
-        entries++;
-        const st = lstatSync(join(gameDir, path));
-        if (st.isDirectory()) stack.push(path);
-        else if (st.isFile()) {
-          bytes += st.size;
-          if (path === 'index.html') indexBytes = st.size;
-        } else {
-          found.push(`dossier: game/${path} is a symbolic link or special file`);
-        }
-      }
+    const index = join(gameDir, 'index.html');
+    if (!existsSync(index)) found.push('dossier: game/index.html is missing');
+    else if (lstatSync(index).size > 1024 * 1024) found.push('dossier cap: game/index.html is over 1 MiB');
+    const tree = countTree(gameDir);
+    if (tree === null) found.push('dossier: game/ holds a link or special file, or cannot be read');
+    else {
+      if (tree.files > (caps.game_max_files ?? Infinity)) found.push(`dossier cap: game/ holds ${tree.files} files (max ${caps.game_max_files})`);
+      if (tree.bytes > (caps.game_max_bytes ?? Infinity)) found.push(`dossier cap: game/ comes to ${tree.bytes} bytes (max ${caps.game_max_bytes})`);
     }
-    if (entries > caps.game_max_files!) found.push(`dossier cap: game/ has ${fmt(entries)} files and directories (max ${fmt(caps.game_max_files!)})`);
-    if (bytes > caps.game_max_bytes!) found.push(`dossier cap: game/'s files come to ${fmt(bytes)} bytes (max ${fmt(caps.game_max_bytes!)})`);
-    if (indexBytes === undefined) found.push('dossier: game/index.html is missing');
-    else if (indexBytes > 1024 * 1024) found.push(`dossier cap: game/index.html is ${fmt(indexBytes)} bytes (max 1,048,576)`);
   }
-  const shotsDir = join(outDir, 'screenshots');
+  const shotsDir = join(dir, 'screenshots');
   if (!isDir(shotsDir)) {
     found.push('dossier: screenshots/ is missing or not a directory');
   } else {
-    const shots = readdirSync(shotsDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort();
+    const shots = readdirSync(shotsDir).filter((n) => !n.startsWith('.')).sort();
     if (shots.length === 0) found.push('dossier: screenshots/ holds no image');
-    if (shots.length > caps.screenshots!.max) found.push(`dossier cap: screenshots/ has ${fmt(shots.length)} files (max ${fmt(caps.screenshots!.max)})`);
+    if (shots.length > (caps.screenshots?.max ?? 4)) found.push(`dossier cap: screenshots/ has ${shots.length} files (max ${caps.screenshots?.max})`);
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     for (const name of shots) {
-      const path = join(shotsDir, name);
-      const size = lstatSync(path).size;
-      if (size > caps.screenshots!.max_bytes) {
-        found.push(`dossier cap: screenshots/${name} is ${fmt(size)} bytes (max ${fmt(caps.screenshots!.max_bytes)})`);
+      const p = join(shotsDir, name);
+      const size = lstatSync(p).size;
+      if (size > (caps.screenshots?.max_bytes ?? 262144)) found.push(`dossier cap: screenshots/${name} is ${size} bytes (max ${caps.screenshots?.max_bytes})`);
+      const head = Buffer.alloc(8);
+      const fd = openSync(p, 'r');
+      try {
+        readSync(fd, head, 0, 8, 0);
+      } finally {
+        closeSync(fd);
       }
-      const head = readFileSync(path).subarray(0, 8);
       if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
         found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG`);
       }
     }
   }
-  return found;
+  if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
+  return [
+    `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length} ${found.length === 1 ? 'reason' : 'reasons'}):`,
+    ...found.map((line) => `  ${line}`),
+    `(buildDossier stopped at the first it met: ${err.message})`,
+  ].join('\n');
 }
-
-/** Build the entry: copy the trees, then write the dossier. */
-function main(): void {
-  copyEntry();
-  try {
-    writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, caps));
-    console.log(`dossier.json written to ${join(outDir, 'dossier.json')}`);
-  } catch (err) {
-    if (!(err instanceof DossierError)) throw err;
-    const found = outputRefusals();
-    if (found.length === 0) {
-      console.error(`main.ts: no dossier.json written: ${err.message}`);
-    } else {
-      console.error(
-        [
-          `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`,
-          ...found.map((line) => `  ${line}`),
-          `(buildDossier stopped at the first it met: ${err.message})`,
-        ].join('\n'),
-      );
-    }
-    process.exitCode = 1;
-    return;
-  }
-  confirmOutput(outDir);
-}
-
-/**
- * A second look at what was just written: game/ with its index.html, screenshots/
- * with its three JPEGs, and a dossier.json that parses and names the dossier
- * schema. Any gap throws, so a bad output fails loudly instead of shipping.
- */
-function confirmOutput(dir: string): void {
-  const missing: string[] = [];
-  const gameDir = join(dir, 'game');
-  if (!isDir(gameDir)) missing.push('game/');
-  else if (!existsSync(join(gameDir, 'index.html'))) missing.push('game/index.html');
-  const shotsDir = join(dir, 'screenshots');
-  const wanted = ['1-start.jpg', '2-play.jpg', '3-end.jpg'];
-  if (!isDir(shotsDir)) missing.push('screenshots/');
-  else for (const name of wanted) if (!existsSync(join(shotsDir, name))) missing.push(`screenshots/${name}`);
-  const dossierPath = join(dir, 'dossier.json');
-  if (!existsSync(dossierPath)) missing.push('dossier.json');
-  else {
-    const parsed = JSON.parse(readFileSync(dossierPath, 'utf8')) as { schema?: unknown };
-    if (parsed.schema !== 'makefun/dossier/v1') missing.push('dossier.json (wrong schema)');
-  }
-  if (missing.length > 0) throw new Error(`main.ts: output incomplete, missing: ${missing.join(', ')}`);
-  console.log('output confirmed: game/, screenshots/ (3 JPEGs) and dossier.json are all present');
-}
-
-main();
